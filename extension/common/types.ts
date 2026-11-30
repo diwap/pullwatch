@@ -119,6 +119,11 @@ export interface PrDetails {
   state: 'OPEN' | 'CLOSED' | 'MERGED' | string;
   isDraft: boolean;
   checkState: CheckRollupState;
+  /**
+   * Approve gate: all checks green except names starting with `ai-`.
+   * Undefined on rows saved before this field existed (menu falls back to checkState).
+   */
+  approveChecksOk?: boolean;
   mergeStateStatus: MergeStateStatus;
   mergeable: boolean | null;
   /** Branch-protection review state; independent of CI check rollup. */

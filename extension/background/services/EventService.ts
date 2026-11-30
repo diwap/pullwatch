@@ -17,7 +17,7 @@ import {
   STORAGE_KEY_INSTALL_SESSION_CHECK_COMPLETE,
   STORAGE_KEY_PR_FETCH_IN_PROGRESS,
 } from '@common/constants';
-import { isGitHubWebSessionAuthError } from '@common/errors';
+import { isGitHubWebSessionAuthError, RateLimitError } from '@common/errors';
 import { ManualPrRefreshCoordinator } from './coordinators/ManualPrRefreshCoordinator';
 import {
   DEV_TEST_ACTION,
@@ -362,9 +362,26 @@ export class EventService implements IEventService {
         await this.withPrUiFetchIndicator(async () => {
           const waveStatus = await gitHubStatusClient.getStatus({ bypassCache: true });
           prService.beginPrListHealthWave();
-          await prService.fetchAndUpdateAssignedPRs(false, true, waveStatus);
-          await prService.updateMergedPRs(false, true, waveStatus);
-          await prService.updateAuthoredPRs(false, true, waveStatus);
+          const waveLists: Array<() => Promise<unknown>> = [
+            () => prService.fetchAndUpdateAssignedPRs(false, true, waveStatus),
+            () => prService.updateMergedPRs(false, true, waveStatus),
+            () => prService.updateAuthoredPRs(false, true, waveStatus),
+          ];
+          for (const runList of waveLists) {
+            try {
+              await runList();
+            } catch (error) {
+              if (!(error instanceof RateLimitError)) throw error;
+              // WHY [stop wave on 429]: GitHub is throttling this session; the remaining lists
+              // would only burn requests. Backoff is already recorded by PrFetchErrorHandler.
+              // Breaking (not throwing) lets alarmSeqClock.advance() below still run.
+              this.debugService.warn(
+                '[EventService] GitHub rate limited during alarm wave — skipping remaining lists until backoff clears',
+                error
+              );
+              break;
+            }
+          }
         });
 
         // WHY [advance after persist]: tombstone window is anchored to alarm waves; advancing here
@@ -508,14 +525,23 @@ export class EventService implements IEventService {
     // a throw here would escape `withPrUiFetchIndicator`'s finally and mask auth errors.
     try {
       const api = this.serviceContainer.getService('gitHubApiService');
-      await api.fetchTodayPrs();
+      // WHY [independent steps]: a Today seed failure must not skip check/review details sync.
+      try {
+        await api.fetchTodayPrs();
+      } catch (error) {
+        this.debugService.warn('[EventService] Today list enrich failed:', error);
+      }
       if (await api.hasToken()) {
         try {
           await api.enrichRequestedTeamsOnStoredLists();
         } catch (error) {
           this.debugService.warn('[EventService] Team slug enrich failed:', error);
         }
-        await api.syncPrDetailsFromStoredLists();
+        try {
+          await api.syncPrDetailsFromStoredLists();
+        } catch (error) {
+          this.debugService.error('[EventService] PR details sync failed:', error);
+        }
       }
     } catch (error) {
       this.debugService.warn('[EventService] GitHub API enrichment failed:', error);

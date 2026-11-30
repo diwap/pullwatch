@@ -83,6 +83,22 @@ describe('getPrMenuActions', () => {
     ).toEqual(['hide']);
   });
 
+  it('uses approveChecksOk when present (ai-* checks ignored)', () => {
+    expect(
+      getPrMenuActions(
+        details({ checkState: 'FAILURE', approveChecksOk: true, reviewDecision: 'REVIEW_REQUIRED' }),
+        { isHidden: false, canApprove: true, hasToken: true }
+      ).map((a) => a.id)
+    ).toContain('approve');
+
+    expect(
+      getPrMenuActions(
+        details({ checkState: 'SUCCESS', approveChecksOk: false }),
+        { isHidden: false, canApprove: true, hasToken: true }
+      ).map((a) => a.id)
+    ).not.toContain('approve');
+  });
+
   it('allows approve when there are no status checks', () => {
     expect(
       getPrMenuActions(details({ checkState: null, reviewDecision: 'REVIEW_REQUIRED' }), {

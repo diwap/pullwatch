@@ -15,6 +15,7 @@ import {
 import { parsePrUrl } from '@common/pr-url';
 import { resolveMergeMethod } from '@common/pr-menu-actions';
 import { normalizePrLabels } from '@common/pr-labels';
+import { approveChecksPass, type RollupContextNode } from '@common/approve-checks';
 import { isTeamReviewRequest, normalizeTeamSlug } from '@common/review-request-kind';
 import {
   localDateYmd,
@@ -36,6 +37,10 @@ import type {
 
 const API = 'https://api.github.com';
 const DETAILS_CHUNK = 40;
+/** Sync batch size: smaller than DETAILS_CHUNK because each PR now requests many check contexts. */
+const SYNC_DETAILS_BATCH_SIZE = 15;
+/** Max GraphQL calls per details sync (including split retries). */
+const SYNC_DETAILS_REQUEST_BUDGET = 40;
 
 type GraphQlResponse<T> = { data?: T; errors?: Array<{ message: string }> };
 
@@ -136,7 +141,14 @@ export class GitHubApiService implements IGitHubApiService {
     // Merged list is historical; still enrich open authored/assigned/today.
     void merged;
 
-    const fetched = await this.fetchPrDetails(urls);
+    // WHY [smaller batches + split on failure]: a heavy batch (many checks per PR) can get a 502
+    // from GitHub, and one failure used to drop details for every PR in the sync. Batches are
+    // smaller and split in half on failure, down to one PR, within a per-sync request budget.
+    const fetched: PrDetailsMap = {};
+    const budget = { left: SYNC_DETAILS_REQUEST_BUDGET };
+    for (let i = 0; i < urls.length; i += SYNC_DETAILS_BATCH_SIZE) {
+      await this.fetchPrDetailsSplitting(urls.slice(i, i + SYNC_DETAILS_BATCH_SIZE), fetched, budget);
+    }
     // Merge into existing so a partial GraphQL failure does not wipe checks already shown.
     const existing =
       (await this.storageService.get<PrDetailsMap>(STORAGE_KEY_PR_DETAILS)) ?? {};
@@ -427,9 +439,25 @@ export class GitHubApiService implements IGitHubApiService {
       body: JSON.stringify({ query, variables }),
     });
 
-    const json = (await response.json()) as GraphQlResponse<T>;
+    // WHY [read text first]: GitHub gateways return HTML (502/504) or an empty body under load.
+    // Calling response.json() first turned those into "Unexpected token '<'" instead of the HTTP status.
+    const text = await response.text();
+    let json: GraphQlResponse<T> | null = null;
+    try {
+      json = JSON.parse(text) as GraphQlResponse<T>;
+    } catch {
+      json = null;
+    }
     if (!response.ok) {
-      throw new Error(formatGithubError(response.status, JSON.stringify(json)));
+      if (json) throw new Error(formatGithubError(response.status, JSON.stringify(json)));
+      throw new Error(
+        response.status >= 500
+          ? `GitHub GraphQL unavailable (HTTP ${response.status})`
+          : formatGithubError(response.status, text)
+      );
+    }
+    if (!json) {
+      throw new Error(`GitHub GraphQL returned a non-JSON response (HTTP ${response.status})`);
     }
     if (json.errors?.length) {
       const message = json.errors.map((e) => e.message).join('; ');
@@ -439,6 +467,37 @@ export class GitHubApiService implements IGitHubApiService {
     }
     if (!json.data) throw new Error('Empty GraphQL response');
     return json.data;
+  }
+
+  /**
+   * Fetches details for `urls` into `out`. On a non-auth failure, splits the batch in half and
+   * retries each half. Gives up on a single PR that still fails (logged, others unaffected).
+   */
+  private async fetchPrDetailsSplitting(
+    urls: string[],
+    out: PrDetailsMap,
+    budget: { left: number }
+  ): Promise<void> {
+    if (urls.length === 0) return;
+    if (budget.left <= 0) {
+      this.debugService.warn('[GitHubApiService] PR details sync request budget exhausted');
+      return;
+    }
+    budget.left -= 1;
+    try {
+      Object.assign(out, await this.fetchPrDetailsChunk(urls));
+      return;
+    } catch (error) {
+      // Auth / SSO problems affect every batch equally; splitting would only multiply requests.
+      if (error instanceof Error && /\(40[13]\)|SSO/.test(error.message)) throw error;
+      if (urls.length === 1) {
+        this.debugService.error(`[GitHubApiService] PR details failed for ${urls[0]}:`, error);
+        return;
+      }
+      const mid = Math.ceil(urls.length / 2);
+      await this.fetchPrDetailsSplitting(urls.slice(0, mid), out, budget);
+      await this.fetchPrDetailsSplitting(urls.slice(mid), out, budget);
+    }
   }
 
   private async fetchPrDetailsChunk(urls: string[]): Promise<PrDetailsMap> {
@@ -473,7 +532,15 @@ export class GitHubApiService implements IGitHubApiService {
               rebaseMergeAllowed
               viewerDefaultMergeMethod
             }
-            statusCheckRollup { state }
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                nodes {
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
             commits(last: 1) {
               nodes {
                 commit {
@@ -656,7 +723,15 @@ function mapResourceToDetails(
   if (typeof n.id !== 'string') return null;
 
   const repo = (n.repository ?? {}) as Record<string, unknown>;
-  const prRollup = (n.statusCheckRollup as { state?: string } | null | undefined)?.state;
+  const prRollupNode = n.statusCheckRollup as
+    | {
+        state?: string;
+        contexts?: { nodes?: RollupContextNode[] | null } | null;
+      }
+    | null
+    | undefined;
+  const prRollup = prRollupNode?.state;
+  const approveChecksOk = approveChecksPass(prRollupNode?.contexts?.nodes);
   const commits = n.commits as {
     nodes?: Array<{ commit?: { statusCheckRollup?: { state?: string } } }>;
   } | undefined;
@@ -697,6 +772,7 @@ function mapResourceToDetails(
     state: String(n.state || 'OPEN'),
     isDraft: Boolean(n.isDraft),
     checkState: (rollup as CheckRollupState) ?? null,
+    approveChecksOk,
     mergeStateStatus: String(n.mergeStateStatus || 'UNKNOWN'),
     mergeable,
     reviewDecision,
