@@ -87,6 +87,11 @@ export class PrFetchErrorHandler {
 
   /** Missing GitHub cookie session is normal; do not log it as a service fault. */
   private logTransportFailure(label: string, error: unknown): void {
+    // WHY [warn]: A 429 is expected while GitHub throttles; backoff already handles it.
+    if (error instanceof RateLimitError) {
+      this.debugService.warn(`[PrFetchErrorHandler] ${label}: ${error.message}`);
+      return;
+    }
     if (isGitHubWebSessionAuthError(error)) {
       this.debugService.warn(
         `[PrFetchErrorHandler] ${label} — GitHub not signed in (expected until user logs in on github.com):`,

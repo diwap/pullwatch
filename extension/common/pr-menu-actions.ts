@@ -44,9 +44,10 @@ export function getPrMenuActions(
   if (!context.hasToken || !details) return actions;
   if (details.state !== 'OPEN' || details.isDraft) return actions;
 
-  // Approve after CI is green (or no checks configured). Independent of reviewDecision /
-  // merge BLOCKED — those wait on approval; checks must not.
-  if (context.canApprove && checksAllowApprove(details.checkState)) {
+  // Approve when every non-`ai-*` check is green. Independent of reviewDecision / merge
+  // BLOCKED — those wait on approval; checks must not.
+  const approveChecksOk = details.approveChecksOk ?? checksAllowApprove(details.checkState);
+  if (context.canApprove && approveChecksOk) {
     actions.push({ id: 'approve', label: 'Approve' });
   }
 
